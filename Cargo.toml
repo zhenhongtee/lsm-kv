@@ -1,0 +1,8 @@
+[package]
+name = "lsm-kv"
+version = "0.1.0"
+edition = "2021"
+description = "A log-structured merge tree key-value store"
+license = "MIT"
+
+[dependencies]
