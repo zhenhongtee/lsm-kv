@@ -15,22 +15,24 @@ collection.
 ```mermaid
 flowchart LR
     subgraph Write path
-        W[put/delete] --> WAL[WAL<br/>append-only log]
-        WAL --> MT[Memtable<br/>BTreeMap + tombstones]
-        MT -->|size ≥ threshold| FL[Flush]
+        W["put / delete"] --> WAL["WAL<br/>append-only log"]
+        WAL --> MT["Memtable<br/>BTreeMap + tombstones"]
+        MT -->|"size >= threshold"| FL["Flush"]
     end
-    FL --> SST[(SSTable<br/>sorted run + CRC footer)]
-    SST -->|count ≥ 8| CP[Compaction<br/>merge all runs]
-    CP --> SST2[(single merged SSTable)]
+    FL --> SST[("SSTable<br/>sorted run + CRC footer")]
+    SST -->|"count >= 8"| CP["Compaction<br/>merge all runs"]
+    CP --> SST2[("merged SSTable")]
 
     subgraph Read path
-        R[get/scan] --> MT
-        MT -->|miss| S1[SSTable newest]
-        S1 -->|miss| S2[SSTable older ...]
+        R["get / scan"] --> MT
+        MT -->|"miss"| S1["newest SSTable"]
+        S1 -->|"miss"| S2["older SSTables ..."]
     end
 
-    OPEN[open] --> RP[WAL replay → memtable]
-    OPEN --> LD[load SSTables by gen]
+    subgraph Open
+        OP["open"] --> RP["WAL replay into memtable"]
+        OP --> LD["load SSTables by generation"]
+    end
 ```
 
 ## Usage
