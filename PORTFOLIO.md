@@ -89,11 +89,3 @@ benchmarks are debug-build numbers on one laptop — they show the shape of
 the costs, not a perf claim. If I were continuing this, leveled compaction
 is the first thing I'd do, then bloom filters, then actually thinking about
 fsync semantics instead of hand-waving them.
-
-## If someone asks me about it in an interview
-
-The two things worth knowing cold: tombstones have to propagate through
-every layer until compaction can prove no older copy exists, and the WAL
-only resets *after* the SSTable is synced — crash in between and you just
-replay duplicates the memtable dedups anyway. LSMs pay for cheap writes
-with read and write amplification; that's the whole trade.
