@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use lsm_kv::store::Store;
@@ -12,6 +12,7 @@ fn usage() -> ! {
     eprintln!("  scan [start] [end]    print live key/value pairs in order");
     eprintln!("  demo [ops]            run scripted workload, verify vs model");
     eprintln!("  bench [ops]           throughput benchmark (writes, reopen, reads)");
+    eprintln!("  crash-test [rounds]   kill -9 writers mid-run, verify prefix consistency");
     std::process::exit(2);
 }
 
@@ -195,6 +196,103 @@ fn run_bench(dir: PathBuf, ops: usize) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Sequential puts `crash-{i:08}` → value `{i}`. Because ops are ordered
+/// and WAL-first, surviving keys must always form a prefix 0..M.
+fn crash_writer(dir: &Path, ops: usize) -> ExitCode {
+    let mut store = Store::open_with_options(dir, 4096, 6).expect("open");
+    for i in 0..ops {
+        store
+            .put(format!("crash-{i:08}").as_bytes(), i.to_string().as_bytes())
+            .expect("put");
+    }
+    ExitCode::SUCCESS
+}
+
+fn crash_key(i: usize) -> Vec<u8> {
+    format!("crash-{i:08}").into_bytes()
+}
+
+/// Verify: reopen succeeds, present keys are exactly a prefix 0..M with
+/// matching values, and scan agrees. Returns number of surviving keys.
+fn verify_crash_dir(dir: &Path, ops: usize) -> Result<usize, String> {
+    let mut store = Store::open_with_options(dir, 4096, 6).map_err(|e| e.to_string())?;
+    let mut present = 0usize;
+    for i in 0..ops {
+        match store.get(&crash_key(i)).map_err(|e| e.to_string())? {
+            Some(v) => {
+                if v != i.to_string().as_bytes() {
+                    return Err(format!("key {i}: value {v:?} != {i}"));
+                }
+                present += 1;
+            }
+            None => break, // first gap ends the prefix
+        }
+    }
+    // No keys beyond the prefix may exist.
+    for i in present..ops.min(present + 100) {
+        if store
+            .get(&crash_key(i))
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            return Err(format!("gap then key {i} present — not a prefix"));
+        }
+    }
+    let scanned = store.scan(b"crash-", None).map_err(|e| e.to_string())?;
+    if scanned.len() != present {
+        return Err(format!(
+            "scan has {} keys, prefix says {present}",
+            scanned.len()
+        ));
+    }
+    Ok(present)
+}
+
+fn run_crash_test(rounds: usize) -> ExitCode {
+    use std::time::Duration;
+
+    let exe = std::env::current_exe().expect("current_exe");
+    let ops = 30_000usize;
+    println!("== lsm-kv crash-test ==");
+    println!("{rounds} rounds × {ops} sequential puts, kill -9 at random point\n");
+
+    let mut total_survived = 0usize;
+    for round in 0..rounds {
+        let dir = std::env::temp_dir().join(format!("lsm-kv-crash-{}-{round}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut child = std::process::Command::new(&exe)
+            .args(["crash-writer", "--dir"])
+            .arg(&dir)
+            .arg(ops.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn writer");
+
+        // Kill at a random-ish point: sleep a deterministic-but-varying delay.
+        let delay_ms = 20 + (round as u64 * 37) % 350;
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        let _ = child.kill(); // SIGKILL-equivalent on unix; no cleanup handlers run
+        let _ = child.wait();
+
+        match verify_crash_dir(&dir, ops) {
+            Ok(survived) => {
+                total_survived += survived;
+                println!("  round {round}: killed at ~{delay_ms}ms → {survived}/{ops} keys survived, consistent");
+            }
+            Err(e) => {
+                println!("  round {round}: CORRUPTION — {e}");
+                let _ = std::fs::remove_dir_all(&dir);
+                return ExitCode::FAILURE;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    println!("\nRESULT: PASS — {rounds} kill -9 rounds, no corruption, prefix invariant held");
+    let _ = total_survived;
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let mut dir = PathBuf::from(".");
@@ -214,6 +312,18 @@ fn main() -> ExitCode {
         usage();
     }
 
+    if cmd_args[0] == "crash-writer" {
+        // internal: crash-test spawns this; dir comes from --dir flag
+        let ops = cmd_args
+            .get(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(30_000);
+        return crash_writer(&dir, ops);
+    }
+    if cmd_args[0] == "crash-test" {
+        let rounds = cmd_args.get(1).and_then(|s| s.parse().ok()).unwrap_or(8);
+        return run_crash_test(rounds);
+    }
     if cmd_args[0] == "demo" || cmd_args[0] == "bench" {
         let n = cmd_args
             .get(1)
