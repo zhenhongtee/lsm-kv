@@ -7,6 +7,27 @@ box — this is the "how would I build a database" answer, implemented.
 
 ## The pieces
 
+```mermaid
+flowchart LR
+    subgraph Write
+        P["put/delete"] --> W["wal.log<br/>len | crc32 | payload"]
+        W --> M["memtable<br/>BTreeMap + tombstones"]
+        M -->|"bytes >= threshold"| F["flush"]
+        F --> S[("sstable-N.db")]
+        S -->|"count >= 8"| C["compact all runs"]
+        C --> S2[("merged run")]
+    end
+    subgraph Read
+        G["get/scan"] --> M
+        M -->|"miss"| T1["newest SSTable"]
+        T1 -->|"miss"| T2["older SSTables ..."]
+    end
+    subgraph Open
+        O["Store::open"] --> L["load sstables by gen"]
+        O --> RP["replay WAL → memtable"]
+    end
+```
+
 - **WAL** (`src/wal.rs`): append-only log, `len | crc32 | payload`
   frames. Torn tails get truncated on open.
 - **Memtable** (`src/store.rs`): `BTreeMap<Vec<u8>, Option<Vec<u8>>>` —
