@@ -12,7 +12,7 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::crc32::crc32;
 
@@ -25,6 +25,7 @@ type Entry = (Vec<u8>, Option<Vec<u8>>);
 
 pub struct Sstable {
     file: File,
+    path: PathBuf,
     /// Sorted `(key, byte_offset)` for every entry — keys only, values are
     /// read from disk on demand. This is the in-memory index.
     index: Vec<(Vec<u8>, u64)>,
@@ -126,6 +127,7 @@ impl Sstable {
 
         Ok(Self {
             file,
+            path: path.to_path_buf(),
             index,
             entries: count,
         })
@@ -162,6 +164,10 @@ impl Sstable {
 
     pub fn is_empty(&self) -> bool {
         self.index.is_empty()
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 }
 

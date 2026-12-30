@@ -56,6 +56,7 @@ fn run_demo(dir: PathBuf, ops: usize) -> ExitCode {
         println!("  applied: {n_put} puts, {n_del} deletes");
         println!("  memtable entries: {}", store.memtable_len());
         println!("  SSTables flushed: {}", store.sstable_count());
+        println!("  compactions run: {}", store.compaction_count());
     }
 
     let wal_size = std::fs::metadata(dir.join("wal.log"))

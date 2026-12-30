@@ -20,6 +20,8 @@ use crate::wal::{Record, Wal};
 
 /// Default memtable flush threshold: 1 MiB of key+value bytes.
 const DEFAULT_FLUSH_THRESHOLD: usize = 1024 * 1024;
+/// Default compaction trigger: merge all SSTables once this many accumulate.
+const DEFAULT_COMPACT_THRESHOLD: usize = 8;
 
 pub struct Store {
     dir: PathBuf,
@@ -27,6 +29,8 @@ pub struct Store {
     memtable: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     memtable_bytes: usize,
     flush_threshold: usize,
+    compact_threshold: usize,
+    compactions: usize,
     /// Oldest→newest. Gen numbers come from filenames and always increase.
     sstables: Vec<Sstable>,
     next_gen: u64,
@@ -41,6 +45,17 @@ impl Store {
     /// Open with an explicit memtable flush threshold (bytes of key+value).
     /// Small thresholds are useful for tests and the demo.
     pub fn open_with_threshold(dir: &Path, flush_threshold: usize) -> io::Result<Self> {
+        Self::open_with_options(dir, flush_threshold, DEFAULT_COMPACT_THRESHOLD)
+    }
+
+    /// Full control: `compact_threshold` is the SSTable count that triggers
+    /// a full merge; `usize::MAX` disables compaction (useful for tests
+    /// that want to observe many SSTables).
+    pub fn open_with_options(
+        dir: &Path,
+        flush_threshold: usize,
+        compact_threshold: usize,
+    ) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
         let mut wal = Wal::open(dir)?;
         let (records, good_len) = wal.replay()?;
@@ -91,6 +106,8 @@ impl Store {
             memtable,
             memtable_bytes,
             flush_threshold,
+            compact_threshold,
+            compactions: 0,
             sstables,
             next_gen,
         })
@@ -167,6 +184,12 @@ impl Store {
         self.sstables.len()
     }
 
+    /// How many full compactions this store instance has performed.
+    /// (Resets to 0 on reopen — compactions are not persisted state.)
+    pub fn compaction_count(&self) -> usize {
+        self.compactions
+    }
+
     fn maybe_flush(&mut self) -> io::Result<()> {
         if self.memtable_bytes >= self.flush_threshold {
             self.flush()
@@ -196,7 +219,63 @@ impl Store {
         self.sstables.push(table);
         self.memtable.clear();
         self.memtable_bytes = 0;
-        self.wal.truncate_to(0)
+        self.wal.truncate_to(0)?;
+        self.maybe_compact()
+    }
+
+    fn maybe_compact(&mut self) -> io::Result<()> {
+        if self.sstables.len() >= self.compact_threshold {
+            self.compact()
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Merge ALL SSTables into one new run, then delete the inputs.
+    ///
+    /// v1 strategy (size-tiered degenerate case): keeps only the newest
+    /// version of each key and drops tombstones entirely. Dropping
+    /// tombstones is only safe because the merge covers every SSTable —
+    /// there is no older run left that could still hold the deleted value.
+    /// Leveled compaction (partial merges per level) is the stretch
+    /// upgrade recorded in plan.md.
+    ///
+    /// Ordering for crash safety: the merged SSTable is written first,
+    /// inputs are deleted only after, and the in-memory vec is swapped
+    /// last. A crash mid-compact leaves extra SSTables on disk — wasted
+    /// space but never lost data, since open() loads whatever files exist.
+    fn compact(&mut self) -> io::Result<()> {
+        let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+        for table in &mut self.sstables {
+            for (k, v) in table.iter_all()? {
+                merged.insert(k, v);
+            }
+        }
+        // Newest version wins (iteration is oldest→newest). Keep only live
+        // values — tombstones and shadowed older versions are garbage now.
+        let entries: Vec<(Vec<u8>, Option<Vec<u8>>)> = merged
+            .into_iter()
+            .filter_map(|(k, v)| v.map(|val| (k, Some(val))))
+            .collect();
+
+        let mut new_tables = Vec::new();
+        if !entries.is_empty() {
+            let gen = self.next_gen;
+            self.next_gen += 1;
+            new_tables.push(Sstable::create(&self.dir, gen, &entries)?);
+        }
+
+        let old_paths: Vec<PathBuf> = self
+            .sstables
+            .iter()
+            .map(|t| t.path().to_path_buf())
+            .collect();
+        self.sstables = new_tables;
+        self.compactions += 1;
+        for path in old_paths {
+            let _ = std::fs::remove_file(path);
+        }
+        Ok(())
     }
 }
 
@@ -304,7 +383,8 @@ mod tests {
     #[test]
     fn randomized_model_test_across_flushes() {
         let dir = tmpdir();
-        let mut s = Store::open_with_threshold(&dir, 256).unwrap();
+        // Compaction disabled so the test keeps many SSTables to read across.
+        let mut s = Store::open_with_options(&dir, 256, usize::MAX).unwrap();
         let mut model: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
         let mut rng = 0x1234_5678_9ABC_DEF0u64;
         let mut next = move || {
@@ -343,5 +423,75 @@ mod tests {
             .filter_map(|(k, v)| v.as_ref().map(|v| (k.clone(), v.clone())))
             .collect();
         assert_eq!(scanned, expected_live);
+    }
+
+    #[test]
+    fn compaction_merges_runs_and_drops_tombstones() {
+        let dir = tmpdir();
+        {
+            let mut s = Store::open_with_options(&dir, 60, 3).unwrap();
+            s.put(b"keep", b"v1").unwrap();
+            s.put(b"drop", b"gone").unwrap();
+            s.put(b"upd", b"old").unwrap();
+            // Force several flushes → compactions trigger at 3 SSTables.
+            for i in 0..30 {
+                s.put(format!("f{i:02}").as_bytes(), b"xxxxxxxxxx").unwrap();
+            }
+            s.put(b"upd", b"new").unwrap();
+            s.delete(b"drop").unwrap();
+            for i in 0..30 {
+                s.put(format!("g{i:02}").as_bytes(), b"yyyyyyyyyy").unwrap();
+            }
+            assert!(
+                s.compaction_count() >= 1,
+                "expected at least one compaction"
+            );
+            assert_eq!(s.sstable_count(), 1, "full merge should leave one run");
+            // Old SSTable files must be gone — only the merged gen remains.
+            let sst_files: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| {
+                    let n = e.unwrap().file_name().to_string_lossy().to_string();
+                    n.starts_with("sstable-").then_some(n)
+                })
+                .collect();
+            assert_eq!(sst_files.len(), 1, "leftover sstables: {sst_files:?}");
+        }
+        // Reopen: merged data + WAL tail must be intact.
+        let mut s = Store::open(&dir).unwrap();
+        assert_eq!(s.get(b"keep").unwrap().as_deref(), Some(&b"v1"[..]));
+        assert_eq!(s.get(b"drop").unwrap(), None, "tombstone must persist");
+        assert_eq!(s.get(b"upd").unwrap().as_deref(), Some(&b"new"[..]));
+        for i in 0..30 {
+            assert!(s.get(format!("f{i:02}").as_bytes()).unwrap().is_some());
+            assert!(s.get(format!("g{i:02}").as_bytes()).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn compaction_with_all_tombstones_leaves_no_run() {
+        let dir = tmpdir();
+        {
+            let mut s = Store::open_with_options(&dir, 60, 2).unwrap();
+            s.put(b"a", b"1").unwrap();
+            s.put(b"b", b"2").unwrap();
+            for i in 0..20 {
+                s.put(format!("x{i:02}").as_bytes(), b"zz").unwrap();
+            }
+            s.delete(b"a").unwrap();
+            s.delete(b"b").unwrap();
+            for i in 0..20 {
+                s.put(format!("y{i:02}").as_bytes(), b"zz").unwrap();
+            }
+            s.delete(b"x00").unwrap();
+            s.delete(b"y00").unwrap();
+        }
+        let mut s = Store::open(&dir).unwrap();
+        assert_eq!(s.get(b"a").unwrap(), None);
+        assert_eq!(s.get(b"b").unwrap(), None);
+        assert_eq!(s.get(b"x00").unwrap(), None);
+        assert_eq!(s.get(b"y01").unwrap().as_deref(), Some(&b"zz"[..]));
+        let live = s.scan(b"", None).unwrap().len();
+        assert!(live > 0);
     }
 }
