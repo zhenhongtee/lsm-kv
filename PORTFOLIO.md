@@ -1,95 +1,99 @@
 # lsm-kv
 
-An LSM-tree key-value store in Rust. ~1,300 lines, zero dependencies, no
-unsafe. I built it because I use Postgres/SQLite daily and wanted to
-actually understand the storage layer instead of treating it as a black
-box — this is the "how would I build a database" answer, implemented.
+A key-value store in Rust built on an LSM tree — write-ahead log, memtable,
+SSTables, compaction. ~1,300 lines, zero dependencies, no unsafe code.
 
-## The pieces
+I kept hitting the same wall at work: I use Postgres and SQLite every day
+but the storage engine is a black box to me. So I built the smallest
+version of one I could actually reason about. This isn't meant to compete
+with RocksDB — it's me answering "how does this stuff actually work?"
+with code instead of blog posts.
+
+## How it fits together
 
 ```mermaid
 flowchart LR
     subgraph Write
-        P["put/delete"] --> W["wal.log<br/>len | crc32 | payload"]
-        W --> M["memtable<br/>BTreeMap + tombstones"]
-        M -->|"bytes >= threshold"| F["flush"]
+        P["put / delete"] --> W["wal.log<br/>len | crc32 | payload"]
+        W --> M["memtable<br/>BTreeMap, None = tombstone"]
+        M -->|"past byte threshold"| F["flush"]
         F --> S[("sstable-N.db")]
-        S -->|"count >= 8"| C["compact all runs"]
-        C --> S2[("merged run")]
+        S -->|"8 runs accumulated"| C["merge everything"]
+        C --> S2[("one run")]
     end
     subgraph Read
-        G["get/scan"] --> M
-        M -->|"miss"| T1["newest SSTable"]
-        T1 -->|"miss"| T2["older SSTables ..."]
+        G["get / scan"] --> M
+        M -->|"not there"| T1["newest SSTable"]
+        T1 -->|"not there"| T2["older ones ..."]
     end
     subgraph Open
-        O["Store::open"] --> L["load sstables by gen"]
-        O --> RP["replay WAL → memtable"]
+        O["open"] --> L["load SSTables"]
+        O --> RP["replay WAL"]
     end
 ```
 
-- **WAL** (`src/wal.rs`): append-only log, `len | crc32 | payload`
-  frames. Torn tails get truncated on open.
-- **Memtable** (`src/store.rs`): `BTreeMap<Vec<u8>, Option<Vec<u8>>>` —
-  `None` is a tombstone. Every write hits the WAL *before* memory.
-- **SSTables** (`src/sstable.rs`): immutable sorted runs. Footer has
-  count + CRC; files written via `.tmp`+rename. On open we build a
-  `key → offset` index so `get` = binary search + one disk read.
-- **Flush**: memtable over its byte threshold drains to
-  `sstable-{gen}.db`, then the WAL resets.
-- **Compaction**: at 8 SSTables, merge *all* runs into one. Newest wins,
-  tombstones dropped — legal only because the merge covers every run.
-- **Reads**: memtable → SSTables newest→oldest, first hit wins.
+The write path is boring on purpose: every `put`/`delete` appends a framed
+record to the WAL first, then touches the memtable. When the memtable gets
+big enough it flushes to a sorted file and the WAL resets — the log only
+needs to cover what's not yet on disk. Reads check the memtable, then walk
+SSTables newest to oldest. First hit wins.
 
-## Why these choices (and what I gave up)
+The SSTable format is simple: sorted `key | value` entries, a footer with a
+count and a CRC32, written via `.tmp` + rename so a crash can't leave a
+half-written file. On open I scan each file once to build a `key → offset`
+index in memory — point lookups become a binary search plus one disk read.
 
-| Choice | Gave up | Why anyway |
-|---|---|---|
-| `BTreeMap` memtable | Skip list perf | Sorted order is free, `Option` = tombstone, std-only |
-| Full-merge compaction | Write amplification | Simplest correct tombstone GC; leveled is the honest upgrade |
-| Every-key→offset index | Memory per SSTable | Simple correct point lookups; sparse index is roadmap |
-| Collect-all `scan` | Streaming merge | Correct first; k-way merge iterator is roadmap |
-| `flush()` not `sync_all` | Power-loss durability | OS-buffer durability only — fsync policy is a real open question |
+Compaction is where it got interesting. At 8 SSTables I merge *all* of
+them into one run: newest version of each key survives, tombstones get
+dropped. The tombstone drop only works because the merge covers every run —
+if any older SSTable survived, a deleted key could come back. That
+invariant took me a second to see and it's the kind of thing you only
+appreciate once you've thought about how it breaks.
 
-The through-line: I picked the *simplest thing that's actually correct*
-at each layer, and wrote down where it stops scaling. That's the point
-of the project — the tradeoffs are the lesson, not the benchmark numbers.
+## What I traded away
 
-## Proof it works
+I won't pretend this is production-grade. Every shortcut was deliberate:
+
+- `BTreeMap` for the memtable instead of a skip list — sorted order for
+  free, and `Option` doubles as the tombstone.
+- Full-merge compaction instead of leveled — simplest thing that actually
+  collects garbage, at the cost of rewriting everything each time.
+- An index entry per key per SSTable — simple and correct, but it's one
+  index slot per key in RAM. Real systems use sparse indexes.
+- `scan` dumps everything into one map and slices it — fine for a demo,
+  embarrassing at scale. A k-way merge iterator is the honest version.
+- `flush()` to the OS but no `sync_all` — survives process death, not
+  necessarily a power cut. Group commit is a whole topic I skipped.
+
+## Does it actually work?
 
 ```sh
-cargo test                        # 13 tests: WAL, SSTable, store, compaction, model test
-./target/release/lsm-kv demo 5000     # deterministic workload vs BTreeMap model → PASS
-./target/release/lsm-kv bench 20000   # ~20.5k writes/s, ~141k reads/s (debug, M3)
-./target/release/lsm-kv crash-test 8  # SIGKILL mid-flush/compaction, prefix invariant holds
+cargo test                     # 13 tests incl. a randomized model test vs BTreeMap
+./target/release/lsm-kv demo 5000    # 5k mixed ops, reopen, verify against model
+./target/release/lsm-kv bench 20000  # ~20.5k writes/s, ~141k reads/s (debug, M3)
+./target/release/lsm-kv crash-test 8 # SIGKILL mid-write, verify consistency
 ```
 
-Crash-test is my favorite: it spawns itself as a writer, gets killed at a
-random point with tiny flush/compact thresholds, then reopens and checks
-that surviving keys form an exact prefix with matching values. 8/8 rounds
-clean. The invariant only holds *because* writes are WAL-first — which is
-the kind of property you only believe after watching it survive a kill.
+The crash test is the one I'm happiest with. It re-runs itself as a writer,
+kills it with `kill -9` at a random point while flushes and compactions are
+in flight, then reopens the data dir and checks that whatever survived forms
+a clean prefix — no gaps, no corrupt frames, values intact. 8 out of 8
+rounds. That only works because writes are WAL-first; the ordering *is* the
+durability argument.
 
-## What's NOT here (honest list)
+## What's missing
 
-Single process, single writer. No SQL, no transactions, no MVCC, no
-replication, no bloom filters, no block indexes, no fsync batching,
-leveled compaction, k-way scan merge. `scan` is O(total data). Benchmarks
-are debug-build local numbers — treat them as "it works and here's the
-shape of the cost", not a perf claim.
+Single process, single writer. No SQL, no transactions, no snapshots, no
+replication. Compaction rewrites the world. `scan` is O(everything). The
+benchmarks are debug-build numbers on one laptop — they show the shape of
+the costs, not a perf claim. If I were continuing this, leveled compaction
+is the first thing I'd do, then bloom filters, then actually thinking about
+fsync semantics instead of hand-waving them.
 
-## If I had more time
+## If someone asks me about it in an interview
 
-Leveled compaction (L0→L1 partial merges) is the biggest real upgrade —
-full-merge rewrites everything and that's fine at 5 SSTables, wrong at
-500. Then sparse index + bloom filters for read amp, then fsync/group
-commit for actual durability semantics.
-
-## Talk track (for interviews, if asked)
-
-- Tombstones must propagate through *every* layer until compaction can
-  prove no older run exists — dropping one early resurrects deleted data.
-- WAL truncation after flush is safe because a crash between
-  SSTable-sync and truncate just replays duplicates the memtable dedups.
-- Read amp = up to N SSTable probes; write amp = rewrite per compaction.
-  LSMs pay in merges what B-trees pay in random I/O upfront.
+The two things worth knowing cold: tombstones have to propagate through
+every layer until compaction can prove no older copy exists, and the WAL
+only resets *after* the SSTable is synced — crash in between and you just
+replay duplicates the memtable dedups anyway. LSMs pay for cheap writes
+with read and write amplification; that's the whole trade.
