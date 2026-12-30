@@ -56,19 +56,39 @@ cargo build --release
 ./target/release/lsm-kv crash-test 8
 ```
 
+## Design decisions
+
+| Choice | Tradeoff accepted |
+|---|---|
+| `BTreeMap` memtable with `Option` tombstones | Sorted order free; skip-list perf forgone |
+| Full-merge compaction at 8 SSTables | Write amplification; leveled compaction is the upgrade path |
+| In-memory `key → offset` index per SSTable | Memory per key; sparse/block index is roadmap |
+| `scan` merges all layers into one map | O(total data) per scan; k-way merge iterator is roadmap |
+| WAL `flush()` without `sync_all` | OS-buffer durability only; fsync/group-commit policy is open |
+
+Deeper narrative and interview notes: [PORTFOLIO.md](PORTFOLIO.md).
+
 ## Verification
 
 ```sh
-cargo test
+cargo test                        # 13 tests: WAL, SSTables, store, compaction, model test
 cargo clippy --all-targets -- -D warnings
 cargo fmt -- --check
+
+./target/release/lsm-kv demo 5000     # deterministic workload vs model → PASS
+./target/release/lsm-kv bench 20000   # ~20.5k writes/s, ~141k reads/s (debug, M3)
+./target/release/lsm-kv crash-test 8  # SIGKILL mid-flush/compaction → consistent
 ```
 
 ## Status
 
-Working embedded KV store: durable writes, sorted-range scans, automatic
-flush and compaction. Single-process, single-writer. Not a SQL engine, not
-a server — see PORTFOLIO.md for design decisions, benchmarks, and roadmap.
+Working embedded KV store: durable writes (WAL + torn-tail recovery),
+sorted-range scans, automatic flush and compaction. Single-process,
+single-writer. Not a SQL engine, not a server.
+
+**Not built:** leveled compaction, bloom filters, block indexes, fsync
+batching, concurrent writers, replication, SQL. Benchmarks are
+debug-build local numbers — see PORTFOLIO.md for methodology caveats.
 
 ## Contributing
 
