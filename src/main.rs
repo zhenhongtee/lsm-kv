@@ -37,9 +37,9 @@ fn run_demo(dir: PathBuf, ops: usize) -> ExitCode {
     println!("data dir: {}", dir.display());
     println!("ops: {ops} (keyspace {keyspace}, ~25% deletes)\n");
 
-    println!("PHASE 1 — writes (memtable + WAL)");
+    println!("PHASE 1 — writes (memtable + WAL, flush threshold 8 KiB)");
     {
-        let mut store = Store::open(&dir).expect("open store");
+        let mut store = Store::open_with_threshold(&dir, 8192).expect("open store");
         for i in 0..ops {
             let key = format!("key{:04}", rng.next() % keyspace as u64).into_bytes();
             if rng.next() % 4 == 0 {
@@ -55,6 +55,7 @@ fn run_demo(dir: PathBuf, ops: usize) -> ExitCode {
         }
         println!("  applied: {n_put} puts, {n_del} deletes");
         println!("  memtable entries: {}", store.memtable_len());
+        println!("  SSTables flushed: {}", store.sstable_count());
     }
 
     let wal_size = std::fs::metadata(dir.join("wal.log"))
@@ -62,22 +63,23 @@ fn run_demo(dir: PathBuf, ops: usize) -> ExitCode {
         .unwrap_or(0);
     println!("  wal.log size: {wal_size} bytes\n");
 
-    println!("PHASE 2 — reopen (WAL replay into fresh memtable)");
-    let store = Store::open(&dir).expect("reopen store");
+    println!("PHASE 2 — reopen (load SSTables + WAL replay)");
+    let mut store = Store::open_with_threshold(&dir, 8192).expect("reopen store");
     println!("  memtable entries after replay: {}", store.memtable_len());
+    println!("  SSTables loaded: {}", store.sstable_count());
 
     println!("PHASE 3 — verify against model");
     let mut checked = 0usize;
     let mut mismatches = 0usize;
     for (key, expected) in &model {
-        let got = store.get(key);
+        let got = store.get(key).expect("get");
         checked += 1;
-        if got != expected.as_deref() {
+        if got.as_deref() != expected.as_deref() {
             mismatches += 1;
             eprintln!(
                 "  MISMATCH {:?}: got {:?}, want {:?}",
                 String::from_utf8_lossy(key),
-                got.map(String::from_utf8_lossy),
+                got.as_deref().map(String::from_utf8_lossy),
                 expected.as_ref().map(|v| String::from_utf8_lossy(v))
             );
         }
@@ -86,15 +88,12 @@ fn run_demo(dir: PathBuf, ops: usize) -> ExitCode {
     for i in 0..20 {
         let key = format!("absent{:03}", i).into_bytes();
         checked += 1;
-        if store.get(&key).is_some() {
+        if store.get(&key).expect("get").is_some() {
             mismatches += 1;
         }
     }
     // Full ordered scan must equal live model entries.
-    let scanned: Vec<(Vec<u8>, Vec<u8>)> = store
-        .scan(b"", None)
-        .map(|(k, v)| (k.to_vec(), v.to_vec()))
-        .collect();
+    let scanned = store.scan(b"", None).expect("scan");
     let expected_live: Vec<(Vec<u8>, Vec<u8>)> = model
         .iter()
         .filter_map(|(k, v)| v.as_ref().map(|v| (k.clone(), v.clone())))
@@ -111,7 +110,10 @@ fn run_demo(dir: PathBuf, ops: usize) -> ExitCode {
 
     println!("  checked {checked} assertions");
     if mismatches == 0 {
-        println!("\nRESULT: PASS — store matches model after WAL replay");
+        println!(
+            "\nRESULT: PASS — store matches model across {} SSTables + WAL replay",
+            store.sstable_count()
+        );
         ExitCode::SUCCESS
     } else {
         println!("\nRESULT: FAIL — {mismatches} mismatches");
@@ -165,14 +167,15 @@ fn main() -> ExitCode {
             .put(cmd_args[1].as_bytes(), cmd_args[2].as_bytes())
             .map(|_| println!("ok")),
         "get" if cmd_args.len() == 2 => match store.get(cmd_args[1].as_bytes()) {
-            Some(v) => {
-                println!("{}", String::from_utf8_lossy(v));
+            Ok(Some(v)) => {
+                println!("{}", String::from_utf8_lossy(&v));
                 Ok(())
             }
-            None => {
+            Ok(None) => {
                 eprintln!("not found");
                 std::process::exit(1);
             }
+            Err(e) => Err(e),
         },
         "delete" if cmd_args.len() == 2 => {
             store.delete(cmd_args[1].as_bytes()).map(|_| println!("ok"))
@@ -180,14 +183,19 @@ fn main() -> ExitCode {
         "scan" if cmd_args.len() <= 3 => {
             let start = cmd_args.get(1).map(|s| s.as_bytes()).unwrap_or(b"");
             let end = cmd_args.get(2).map(|s| s.as_bytes());
-            for (k, v) in store.scan(start, end) {
-                println!(
-                    "{}\t{}",
-                    String::from_utf8_lossy(k),
-                    String::from_utf8_lossy(v)
-                );
+            match store.scan(start, end) {
+                Ok(rows) => {
+                    for (k, v) in rows {
+                        println!(
+                            "{}\t{}",
+                            String::from_utf8_lossy(&k),
+                            String::from_utf8_lossy(&v)
+                        );
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(e),
             }
-            Ok(())
         }
         _ => usage(),
     };
